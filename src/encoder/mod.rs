@@ -1,9 +1,11 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod openmetrics;
 #[cfg(feature = "protobuf")]
 mod pb;
 mod text;
 
+pub use self::openmetrics::{OpenMetricsEncoder, DEFAULT_OPENMETRICS_BUCKETS, OPENMETRICS_FORMAT};
 #[cfg(feature = "protobuf")]
 pub use self::pb::{ProtobufEncoder, PROTOBUF_FORMAT};
 pub use self::text::{TextEncoder, TEXT_FORMAT};

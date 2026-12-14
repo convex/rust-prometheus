@@ -22,11 +22,13 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64 as StdAtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lazy_static::lazy_static;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 use crate::{
     core::{
@@ -45,9 +47,12 @@ const E_10_MAX: i32 = 18;
 const BUCKETS_PER_DECIMAL: usize = 18;
 const DECIMAL_BUCKETS_COUNT: usize = (E_10_MAX - E_10_MIN) as usize;
 const BUCKETS_COUNT: usize = DECIMAL_BUCKETS_COUNT * BUCKETS_PER_DECIMAL;
+const LOWER_SLOT: usize = 0;
+const UPPER_SLOT: usize = BUCKETS_COUNT + 1;
 lazy_static! {
     static ref BUCKET_MULTIPLIER: f64 = 10f64.powf(1.0f64 / BUCKETS_PER_DECIMAL as f64);
-    static ref LOWER_BUCKET_RANGE: String = format!("0...{:.3e}", 10f64.powi(E_10_MIN));
+    static ref LOWER_BUCKET_UPPER_BOUND: f64 = 10f64.powi(E_10_MIN);
+    static ref LOWER_BUCKET_RANGE: String = format!("0...{:.3e}", *LOWER_BUCKET_UPPER_BOUND);
     static ref UPPER_BUCKET_RANGE: String = format!("{:.3e}...+Inf", 10f64.powi(E_10_MAX));
     static ref BUCKET_RANGES: Vec<String> = {
         let mut ranges: Vec<String> = vec![String::new(); BUCKETS_COUNT];
@@ -61,6 +66,22 @@ lazy_static! {
         }
         ranges
     };
+    static ref BUCKET_UPPER_BOUNDS: Vec<f64> = {
+        let mut bounds: Vec<f64> = vec![0.0; BUCKETS_COUNT];
+        let mut v = 10f64.powi(E_10_MIN);
+        for elem in &mut bounds {
+            v *= *BUCKET_MULTIPLIER;
+            *elem = v;
+        }
+        bounds
+    };
+}
+
+#[derive(Clone)]
+struct StoredExemplar {
+    labels: Vec<(String, String)>,
+    value: f64,
+    timestamp_s: f64,
 }
 
 #[derive(Default)]
@@ -69,6 +90,7 @@ struct Inner {
     lower: AtomicU64,
     upper: AtomicU64,
     sum: AtomicF64,
+    exemplars: Mutex<Option<HashMap<usize, StoredExemplar>>>,
 }
 
 /// Histogram is a histogram for non-negative values with automatically created buckets.
@@ -135,8 +157,41 @@ impl VMHistogram {
     /// Add a single observation to the [`VMHistogram`]
     /// Negative values and NaNs are ignored.
     pub fn observe(&self, value: f64) {
-        if value.is_nan() || value < 0.0 {
+        self.observe_inner(value);
+    }
+
+    /// Add a single observation to the [`VMHistogram`] and attach an exemplar
+    /// to the matching bucket when `exemplar_labels` is non-empty.
+    /// Negative values and NaNs are ignored.
+    pub fn observe_with_exemplar(&self, value: f64, exemplar_labels: &[(&str, &str)]) {
+        let Some(slot) = self.observe_inner(value) else {
             return;
+        };
+        if exemplar_labels.is_empty() {
+            return;
+        }
+        let timestamp_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let exemplar = StoredExemplar {
+            labels: exemplar_labels
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            value,
+            timestamp_s,
+        };
+        let inner = self.inner.read();
+        let mut guard = inner.exemplars.lock();
+        guard
+            .get_or_insert_with(HashMap::new)
+            .insert(slot, exemplar);
+    }
+
+    fn observe_inner(&self, value: f64) -> Option<usize> {
+        if value.is_nan() || value < 0.0 {
+            return None;
         }
         self.last_observed_ms
             .store(timer::now_millis(), Ordering::Relaxed);
@@ -145,8 +200,10 @@ impl VMHistogram {
         inner.sum.inc_by(value);
         if bucket_idx < 0.0 {
             inner.lower.inc_by(1);
+            Some(LOWER_SLOT)
         } else if bucket_idx as usize >= BUCKETS_COUNT {
             inner.upper.inc_by(1);
+            Some(UPPER_SLOT)
         } else {
             let mut idx = bucket_idx as usize;
             if idx as f64 == bucket_idx && idx > 0 {
@@ -158,6 +215,7 @@ impl VMHistogram {
             let offset = idx % BUCKETS_PER_DECIMAL;
             let bucket = &inner.decimal_buckets[decimal_bucket_idx];
             bucket[offset].inc_by(1);
+            Some(idx + 1)
         }
     }
 
@@ -166,10 +224,28 @@ impl VMHistogram {
         let mut count_total = 0;
 
         let inner = self.inner.write();
-        for (vmrange, count) in inner.buckets() {
+        let exemplars = inner.exemplars.lock();
+        for (slot, vmrange, upper_bound, count) in inner.buckets() {
             let mut range_proto = proto::VMRange::default();
             range_proto.set_range(vmrange.to_owned());
             range_proto.set_count(count);
+            range_proto.set_upper_bound(upper_bound);
+            if let Some(ex) = exemplars.as_ref().and_then(|map| map.get(&slot)) {
+                let mut ex_proto = proto::Exemplar::default();
+                ex_proto.label = ex
+                    .labels
+                    .iter()
+                    .map(|(k, v)| {
+                        let mut lp = LabelPair::default();
+                        lp.set_name(k.clone());
+                        lp.set_value(v.clone());
+                        lp
+                    })
+                    .collect();
+                ex_proto.set_value(ex.value);
+                ex_proto.set_timestamp_s(ex.timestamp_s);
+                range_proto.exemplar = Some(ex_proto).into();
+            }
             h.ranges.push(range_proto);
             count_total += count;
         }
@@ -247,37 +323,49 @@ impl VMHistogramVec {
 }
 
 impl Inner {
-    /// Returns a iterator of `(vmrange, count)`.
+    /// Returns an iterator of `(slot, vmrange, upper_bound, count)`.
     /// vmrange contains "<start>...<end>" string with bucket bounds. The lower bound
     /// isn't included in the bucket, while the upper bound is included.
     /// This is required to be compatible with Prometheus-style histogram buckets
     /// with `le` (less or equal) labels.
-    fn buckets(&self) -> impl Iterator<Item = (&str, u64)> {
+    fn buckets(&self) -> impl Iterator<Item = (usize, &str, f64, u64)> {
         let lower = self.lower.get();
         let lower_iter = (lower > 0)
-            .then(|| (LOWER_BUCKET_RANGE.as_str(), lower))
+            .then(|| {
+                (
+                    LOWER_SLOT,
+                    LOWER_BUCKET_RANGE.as_str(),
+                    *LOWER_BUCKET_UPPER_BOUND,
+                    lower,
+                )
+            })
             .into_iter();
-        let buckets_iter = self
-            .decimal_buckets
-            .iter()
-            .enumerate()
-            .map(|(decimal_bucket_idx, decimal_bucket)| {
+        let buckets_iter = self.decimal_buckets.iter().enumerate().flat_map(
+            |(decimal_bucket_idx, decimal_bucket)| {
                 decimal_bucket
                     .iter()
                     .enumerate()
-                    .map(move |(offset, count)| {
+                    .flat_map(move |(offset, count)| {
                         let bucket_idx = decimal_bucket_idx * BUCKETS_PER_DECIMAL + offset;
                         let vmrange = BUCKET_RANGES[bucket_idx].as_str();
-                        (count.get() > 0)
-                            .then(|| (vmrange, count.get()))
+                        let upper_bound = BUCKET_UPPER_BOUNDS[bucket_idx];
+                        let c = count.get();
+                        (c > 0)
+                            .then(|| (bucket_idx + 1, vmrange, upper_bound, c))
                             .into_iter()
                     })
-                    .flatten()
-            })
-            .flatten();
+            },
+        );
         let upper = self.upper.get();
         let upper_iter = (upper > 0)
-            .then(|| (UPPER_BUCKET_RANGE.as_str(), upper))
+            .then(|| {
+                (
+                    UPPER_SLOT,
+                    UPPER_BUCKET_RANGE.as_str(),
+                    f64::INFINITY,
+                    upper,
+                )
+            })
             .into_iter();
         lower_iter.chain(buckets_iter).chain(upper_iter)
     }

@@ -199,9 +199,12 @@ pub mod core {
 
 pub use self::counter::{Counter, CounterVec, IntCounter, IntCounterVec};
 pub use self::encoder::Encoder;
+pub use self::encoder::OpenMetricsEncoder;
 #[cfg(feature = "protobuf")]
 pub use self::encoder::ProtobufEncoder;
 pub use self::encoder::TextEncoder;
+pub use self::encoder::DEFAULT_OPENMETRICS_BUCKETS;
+pub use self::encoder::OPENMETRICS_FORMAT;
 #[cfg(feature = "protobuf")]
 pub use self::encoder::PROTOBUF_FORMAT;
 pub use self::encoder::TEXT_FORMAT;
